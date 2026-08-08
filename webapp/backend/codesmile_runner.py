@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,7 +34,7 @@ def _get_thread_inspector():
     if not hasattr(_thread_local, "inspector"):
         Inspector, _ = _load_codesmile()
         _thread_local.inspector = Inspector(
-            "/tmp",
+            tempfile.gettempdir(),
             dataframe_dict_path=_DICT_PATHS["dataframe"],
             model_dict_path=_DICT_PATHS["model"],
             tensor_dict_path=_DICT_PATHS["tensor"],
@@ -68,7 +69,9 @@ def _inspect_file(filename: str, project_path: str) -> dict:
     try:
         df = inspector.inspect(filename)
         if df is not None and not df.empty:
-            rel_path = os.path.relpath(filename, project_path)
+            # Normalize to forward slashes so keys match git's diff output
+            # (git always uses "/" regardless of host OS) for incremental diffing.
+            rel_path = os.path.relpath(filename, project_path).replace(os.sep, "/")
             for _, row in df.iterrows():
                 key = (rel_path, str(row.get("function_name", "")), str(row.get("smell_name", row.get("name_smell", ""))))
                 if key not in results:
@@ -108,23 +111,54 @@ def run_codesmile_on_path(project_path: str) -> dict[str, list[dict]]:
     return results
 
 
-def _apply_incremental(local_path: str, prev_snapshot: dict, changed_files: list[tuple[str, str]]) -> dict:
+def _apply_incremental(
+    local_path: str, prev_snapshot: dict, changed_files: list[tuple[str, str]], commit_hash: str,
+) -> dict:
     """
     Build updated snapshot by re-scanning only the changed .py files.
     Unchanged files retain their previous smell entries.
+
+    Avoids a full `git checkout` of the commit: only the files that actually
+    changed are written to disk (via `git show <hash>:<path>`), so cost scales
+    with diff size instead of repo size/history depth.
     """
+    from .git_client import get_blob_bytes
+
     current_snapshot = dict(prev_snapshot)
 
-    for status, filepath in changed_files:
-        # Drop all previous entries for this file
-        for k in [k for k in current_snapshot if k[0] == filepath]:
-            del current_snapshot[k]
+    # Drop all previous entries for every changed/deleted file first (cheap, sequential).
+    changed_paths = {filepath for _, filepath in changed_files}
+    for k in [k for k in current_snapshot if k[0] in changed_paths]:
+        del current_snapshot[k]
 
-        if status != "D":
-            abs_path = os.path.join(local_path, filepath)
-            if os.path.exists(abs_path):
-                partial = _inspect_file(abs_path, local_path)
-                current_snapshot.update(partial)
+    to_inspect = []
+    for status, filepath in changed_files:
+        abs_path = os.path.join(local_path, filepath)
+        if status == "D":
+            try:
+                os.remove(abs_path)
+            except OSError:
+                pass
+            continue
+        content = get_blob_bytes(local_path, commit_hash, filepath)
+        if content is None:
+            continue
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, "wb") as f:
+            f.write(content)
+        to_inspect.append(abs_path)
+
+    # Re-inspect surviving (non-deleted) files in parallel — independent files,
+    # so results are merged back on the main thread after all futures complete.
+    if to_inspect:
+        workers = min(len(to_inspect), max(os.cpu_count() or 4, 8))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_inspect_file, f, local_path) for f in to_inspect]
+            for future in futures:
+                try:
+                    current_snapshot.update(future.result())
+                except Exception:
+                    continue
 
     return current_snapshot
 
@@ -139,6 +173,8 @@ def scan_repo_commits(
     commits: list[dict],
     start_index: int = 0,
     progress_callback=None,
+    on_smells_found=None,
+    stop_check=None,
 ) -> list[dict]:
     """
     Scan a repo commit-by-commit for smell-introducing commits.
@@ -155,6 +191,9 @@ def scan_repo_commits(
         if i < start_index:
             continue
 
+        if stop_check and stop_check():
+            break
+
         if is_merge_commit(commit):
             if progress_callback:
                 progress_callback(i, skip=True)
@@ -163,21 +202,23 @@ def scan_repo_commits(
         current_hash = commit["hash"]
 
         try:
-            checkout_commit(local_path, current_hash)
-
             if actual_prev_hash is None:
-                # First processed commit: full scan to build baseline snapshot
+                # First processed commit: full checkout + full scan to build baseline snapshot
+                checkout_commit(local_path, current_hash)
                 current_snapshot = run_codesmile_on_path(local_path)
             else:
                 changed = get_changed_python_files(local_path, actual_prev_hash, current_hash)
                 if changed is None:
-                    # git diff failed: fall back to full scan
+                    # git diff failed: fall back to full checkout + full scan
+                    checkout_commit(local_path, current_hash)
                     current_snapshot = run_codesmile_on_path(local_path)
                 elif not changed:
-                    # No .py files touched: snapshot unchanged
+                    # No .py files touched: snapshot unchanged, no disk I/O needed
                     current_snapshot = prev_snapshot
                 else:
-                    current_snapshot = _apply_incremental(local_path, prev_snapshot, changed)
+                    # Only write/re-inspect the files that actually changed —
+                    # no full working-tree checkout needed.
+                    current_snapshot = _apply_incremental(local_path, prev_snapshot, changed, current_hash)
 
             if actual_prev_hash is not None:
                 new_smells = diff_smell_snapshots(prev_snapshot, current_snapshot)
@@ -189,6 +230,8 @@ def scan_repo_commits(
                         "commit_date": commit.get("date"),
                         **smell,
                     })
+                if new_smells and on_smells_found:
+                    on_smells_found(len(new_smells))
 
             prev_snapshot = current_snapshot
             actual_prev_hash = current_hash

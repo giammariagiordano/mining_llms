@@ -6,6 +6,7 @@ Async orchestration for both phases:
 import asyncio
 import json
 import os
+import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 from .db import get_db, now_iso
 from .git_client import clone_or_update, get_commits, get_file_diff, extract_diff_around_line
 from .codesmile_runner import scan_repo_commits
+from .tufano_classifier import classify_commit_message
 from .llm_client import run_ollama_query, run_aggregator, build_prompt, run_normalization_batch
 
 # Global: active asyncio tasks per session
@@ -20,7 +22,15 @@ _active: dict[int, asyncio.Task] = {}
 # SSE subscribers per session
 _queues: dict[int, list[asyncio.Queue]] = {}
 
-_executor = ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 4))
+# I/O-bound work (git clone/fetch, diff reads) — threads mostly block on I/O,
+# so scale generously with core count rather than the old flat 32-thread cap.
+_executor = ThreadPoolExecutor(max_workers=min(64, (os.cpu_count() or 4) * 4))
+
+# Cap how many repos scan at once in Phase 1. Each repo scan does its own git
+# checkouts/diffs + CodeSmile inspection (with its own nested thread pool), so
+# launching dozens at once thrashes CPU/disk and hammers sqlite with concurrent
+# writers hard enough to blow past busy_timeout ("database is locked").
+_PHASE1_CONCURRENCY = min(8, os.cpu_count() or 4)
 
 
 # ─── SSE Pub/Sub ─────────────────────────────────────────────────────────────
@@ -47,6 +57,22 @@ async def _broadcast(session_id: int, event_type: str, data: dict):
             q.put_nowait(msg)
         except asyncio.QueueFull:
             pass
+
+
+async def _auto_chain_next(session_id: int, next_fn):
+    """If the session was started via 'Run All Phases', kick off the next phase
+    server-side so the chain survives page reloads / SSE disconnects."""
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT auto_chain FROM sessions WHERE id=?", (session_id,)
+        )).fetchone()
+    if row and row["auto_chain"]:
+        # The task that's about to call next_fn is still registered in _active
+        # and hasn't returned yet (we're running inside it), so is_running()
+        # would see it as "not done" and next_fn would refuse to start. Clear
+        # it first — this task has no more work left after this call anyway.
+        _active.pop(session_id, None)
+        await next_fn(session_id)
 
 
 # ─── Public Control ──────────────────────────────────────────────────────────
@@ -76,6 +102,18 @@ async def start_phase3(session_id: int):
         return
     t = asyncio.create_task(_run_phase3(session_id))
     _active[session_id] = t
+
+
+async def stop_session(session_id: int):
+    """Cancel any in-flight background task for this session (used before deletion)."""
+    t = _active.get(session_id)
+    if t and not t.done():
+        t.cancel()
+        try:
+            await t
+        except (asyncio.CancelledError, Exception):
+            pass
+    _active.pop(session_id, None)
 
 
 async def _run_phase3(session_id: int):
@@ -108,7 +146,7 @@ async def _run_phase3(session_id: int):
         if not all_labels:
             async with get_db() as db:
                 await db.execute(
-                    "UPDATE sessions SET status='idle', phase3_status='completed', updated_at=? WHERE id=?",
+                    "UPDATE sessions SET status='idle', phase3_status='completed', auto_chain=0, updated_at=? WHERE id=?",
                     (now_iso(), session_id),
                 )
                 await db.commit()
@@ -142,9 +180,9 @@ async def _run_phase3(session_id: int):
 
         # Pass 1: normalize unique lowercased labels → intermediate canonicals
         BATCH_SIZE = 50
-        agg_model = sess.get("aggregator_model") or "llama3.1:8b"
-        base_url = sess.get("ollama_base_url") or "http://localhost:11434"
-        api_key = sess.get("llm_api_key") or "ollama"
+        agg_model = sess.get("aggregator_model") or "meta-llama-3.1-8b-instruct"
+        base_url = sess.get("ollama_base_url") or "http://localhost:1234"
+        api_key = sess.get("llm_api_key") or "lm-studio"
         pass1: dict[str, str] = {}
         for i in range(0, len(unique_for_llm), BATCH_SIZE):
             batch = unique_for_llm[i: i + BATCH_SIZE]
@@ -190,7 +228,7 @@ async def _run_phase3(session_id: int):
                     (session_id, raw, canonical, now),
                 )
             await db.execute(
-                "UPDATE sessions SET status='idle', phase3_status='completed', updated_at=? WHERE id=?",
+                "UPDATE sessions SET status='idle', phase3_status='completed', auto_chain=0, updated_at=? WHERE id=?",
                 (now, session_id),
             )
             await db.commit()
@@ -200,7 +238,7 @@ async def _run_phase3(session_id: int):
     except Exception as e:
         async with get_db() as db:
             await db.execute(
-                "UPDATE sessions SET status='error', phase3_status='error', updated_at=? WHERE id=?",
+                "UPDATE sessions SET status='error', phase3_status='error', auto_chain=0, updated_at=? WHERE id=?",
                 (now_iso(), session_id),
             )
             await db.commit()
@@ -210,7 +248,7 @@ async def _run_phase3(session_id: int):
 async def pause_session(session_id: int):
     async with get_db() as db:
         await db.execute(
-            "UPDATE sessions SET status='pausing', updated_at=? WHERE id=?",
+            "UPDATE sessions SET status='pausing', auto_chain=0, updated_at=? WHERE id=?",
             (now_iso(), session_id),
         )
         await db.commit()
@@ -260,6 +298,9 @@ async def _run_phase1(session_id: int):
                 "SELECT * FROM repositories WHERE session_id=? AND status NOT IN ('scanned','error')",
                 (session_id,),
             )).fetchall()]
+            total_existing_smells = (await (await db.execute(
+                "SELECT COUNT(*) as c FROM smell_commits WHERE session_id=?", (session_id,)
+            )).fetchone())["c"]
 
         if not repos:
             async with get_db() as db:
@@ -269,6 +310,7 @@ async def _run_phase1(session_id: int):
                 )
                 await db.commit()
             await _broadcast(session_id, "phase1_complete", {})
+            await _auto_chain_next(session_id, start_phase2)
             return
 
         async with get_db() as db:
@@ -280,12 +322,37 @@ async def _run_phase1(session_id: int):
 
         await _broadcast(session_id, "status", {"status": "running", "phase": 1})
 
-        # Process repos in parallel (each in its own thread since CodeSmile is sync)
-        tasks = [
-            asyncio.create_task(_scan_repo(session_id, repo, sess))
-            for repo in repos
-        ]
+        # Process repos in parallel (each in its own thread since CodeSmile is sync),
+        # capped so we don't thrash CPU/disk/sqlite with too many at once.
+        repo_sem = asyncio.Semaphore(_PHASE1_CONCURRENCY)
+
+        # Global smell budget: lets the user hand over many repos and have the
+        # scan stop itself once enough smells are found, instead of always
+        # burning through the whole list.
+        max_smells = sess.get("max_smells")
+        counter_lock = threading.Lock()
+        smell_counter = {"n": total_existing_smells}
+
+        def _stop_check():
+            if max_smells is None:
+                return False
+            with counter_lock:
+                return smell_counter["n"] >= max_smells
+
+        def _on_smells_found(n):
+            with counter_lock:
+                smell_counter["n"] += n
+
+        async def _scan_with_sem(repo):
+            async with repo_sem:
+                if _stop_check():
+                    return
+                await _scan_repo(session_id, repo, sess, stop_check=_stop_check, on_smells_found=_on_smells_found)
+
+        tasks = [asyncio.create_task(_scan_with_sem(repo)) for repo in repos]
         await asyncio.gather(*tasks, return_exceptions=True)
+
+        limit_reached = _stop_check()
 
         # Check pause
         async with get_db() as db:
@@ -314,19 +381,20 @@ async def _run_phase1(session_id: int):
             )
             await db.commit()
 
-        await _broadcast(session_id, "phase1_complete", {"smell_count": total})
+        await _broadcast(session_id, "phase1_complete", {"smell_count": total, "limit_reached": limit_reached})
+        await _auto_chain_next(session_id, start_phase2)
 
     except Exception as e:
         async with get_db() as db:
             await db.execute(
-                "UPDATE sessions SET status='error', phase1_status='error', updated_at=? WHERE id=?",
+                "UPDATE sessions SET status='error', phase1_status='error', auto_chain=0, updated_at=? WHERE id=?",
                 (now_iso(), session_id),
             )
             await db.commit()
         await _broadcast(session_id, "error", {"message": str(e)})
 
 
-async def _scan_repo(session_id: int, repo: dict, sess: dict):
+async def _scan_repo(session_id: int, repo: dict, sess: dict, stop_check=None, on_smells_found=None):
     repo_id = repo["id"]
     owner = repo["owner"]
     name = repo["name"]
@@ -409,7 +477,7 @@ async def _scan_repo(session_id: int, repo: dict, sess: dict):
             scanned_index[0] = idx
             if idx % 5 == 0 or idx == total_commits - 1:
                 try:
-                    conn = _sqlite3.connect(_db_path_str, timeout=5)
+                    conn = _sqlite3.connect(_db_path_str, timeout=30)
                     conn.execute(
                         "UPDATE repositories SET current_commit_index=?, updated_at=? WHERE id=?",
                         (idx, now_iso(), repo_id),
@@ -420,7 +488,8 @@ async def _scan_repo(session_id: int, repo: dict, sess: dict):
                     pass
 
         smell_instances = await loop.run_in_executor(
-            _executor, scan_repo_commits, local_path, commits, start_idx, progress_cb
+            _executor, scan_repo_commits, local_path, commits, start_idx, progress_cb,
+            on_smells_found, stop_check,
         )
 
         # Save smell instances to DB
@@ -431,12 +500,13 @@ async def _scan_repo(session_id: int, repo: dict, sess: dict):
                     """INSERT INTO smell_commits
                        (session_id, repo_id, commit_hash, prev_commit_hash, file_path,
                         function_name, smell_type, smell_line, smell_message,
-                        commit_message, commit_date, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        commit_message, commit_date, tufano_category, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (session_id, repo_id, s["commit_hash"], s.get("prev_commit_hash"),
                      s["file_path"], s.get("function_name"), s["smell_type"],
                      s.get("smell_line"), s.get("smell_message"),
-                     s.get("commit_message"), s.get("commit_date"), now, now),
+                     s.get("commit_message"), s.get("commit_date"),
+                     classify_commit_message(s.get("commit_message")), now, now),
                 )
 
             phase1_done_inc = len(smell_instances)
@@ -444,15 +514,22 @@ async def _scan_repo(session_id: int, repo: dict, sess: dict):
                 "UPDATE sessions SET phase1_done=phase1_done+?, updated_at=? WHERE id=?",
                 (phase1_done_inc, now, session_id),
             )
+            # If the global smell budget cut the scan short, the repo isn't fully
+            # scanned yet — leave it 'pending' (with progress saved) so a later
+            # Phase 1 run picks up where it left off instead of skipping it.
+            fully_scanned = not commits or scanned_index[0] >= len(commits) - 1
+            new_status = "scanned" if fully_scanned else "pending"
+            new_index = len(commits) if fully_scanned else scanned_index[0] + 1
             await db.execute(
-                "UPDATE repositories SET status='scanned', current_commit_index=?, updated_at=? WHERE id=?",
-                (len(commits), now, repo_id),
+                "UPDATE repositories SET status=?, current_commit_index=?, updated_at=? WHERE id=?",
+                (new_status, new_index, now, repo_id),
             )
             await db.commit()
 
         await _broadcast(session_id, "repo_complete", {
             "repo_id": repo_id, "repo": f"{owner}/{name}",
             "smells_found": len(smell_instances),
+            "fully_scanned": fully_scanned,
         })
 
     except Exception as e:
@@ -577,6 +654,7 @@ async def _run_phase2(session_id: int):
                         )
                         await db.commit()
                         await _broadcast(session_id, "phase2_complete", {})
+                        await _auto_chain_next(session_id, start_phase3)
                         return
                     await asyncio.sleep(1)
                     continue
@@ -595,7 +673,7 @@ async def _run_phase2(session_id: int):
     except Exception as e:
         async with get_db() as db:
             await db.execute(
-                "UPDATE sessions SET status='error', phase2_status='error', updated_at=? WHERE id=?",
+                "UPDATE sessions SET status='error', phase2_status='error', auto_chain=0, updated_at=? WHERE id=?",
                 (now_iso(), session_id),
             )
             await db.commit()
@@ -648,17 +726,22 @@ async def _classify_smell_inner(sc: dict, sess: dict, sem: asyncio.Semaphore, ag
         if not patterns:
             raise ValueError("No enabled prompt patterns")
 
-        classifier_models = json.loads(sess.get("classifier_models") or '["gemma3:12b","qwen2.5:7b","mistral:7b"]')
-        aggregator_model = sess.get("aggregator_model") or "llama3.1:8b"
-        base_url = sess.get("ollama_base_url") or "http://localhost:11434"
-        api_key = sess.get("llm_api_key") or "ollama"
+        classifier_models = json.loads(sess.get("classifier_models") or '["google/gemma-4-e4b","qwen2.5-7b-instruct","mistral-7b-instruct-v0.3"]')
+        aggregator_model = sess.get("aggregator_model") or "meta-llama-3.1-8b-instruct"
+        base_url = sess.get("ollama_base_url") or "http://localhost:1234"
+        api_key = sess.get("llm_api_key") or "lm-studio"
         temperature = sess.get("temperature", 0.0)
         n_runs = int(sess.get("n_runs") or 3)
 
-        for p in patterns:
-            await _classify_smell_pattern(
+        pattern_results = await asyncio.gather(*[
+            _classify_smell_pattern(
                 sc, p, sess, classifier_models, aggregator_model, base_url, api_key, temperature, n_runs, sem, agg_sem
-            )
+            ) for p in patterns
+        ], return_exceptions=True)
+
+        for r in pattern_results:
+            if isinstance(r, Exception):
+                raise r
 
         # Mark completed if at least one result stored
         async with get_db() as db:
@@ -745,13 +828,12 @@ async def _classify_smell_pattern(
             result = await _call_classifier_once(model_name)
             result["run_number"] = run_idx
             return result
-        # Run n_runs times sequentially to avoid burst rate limiting
-        runs = []
-        for _ in range(n_runs):
-            try:
-                runs.append(await _call_classifier_once(model_name))
-            except Exception as e:
-                runs.append(e)
+        # n_runs all hit the same model, so there's no model-swap risk —
+        # run them concurrently (still bounded by `sem`).
+        runs = await asyncio.gather(
+            *[_call_classifier_once(model_name) for _ in range(n_runs)],
+            return_exceptions=True,
+        )
         valid_runs = [r for r in runs if isinstance(r, dict) and r.get("primary_activity")]
         if not valid_runs:
             raise RuntimeError(f"All {n_runs} runs failed for model {model_name}")
@@ -769,15 +851,15 @@ async def _classify_smell_pattern(
         ))
         return consensus
 
-    # Run classifier models one at a time (not gathered) so each model's calls
-    # stay grouped together — avoids Ollama swapping models on every request
-    # when only one model can stay resident in memory at once.
-    classifier_results = []
-    for idx, model in enumerate(classifier_models):
-        try:
-            classifier_results.append(await _call_classifier_consensus(model, idx))
-        except Exception as e:
-            classifier_results.append(e)
+    # Classifier models run concurrently — safe as long as the LLM server keeps
+    # all classifier models resident in memory simultaneously (confirmed for
+    # this LM Studio setup). If a server only keeps one model loaded at a time,
+    # this reintroduces reload thrashing; fall back to a sequential for-loop
+    # in that case.
+    classifier_results = await asyncio.gather(
+        *[_call_classifier_consensus(model, idx) for idx, model in enumerate(classifier_models)],
+        return_exceptions=True,
+    )
 
     # Filter out exceptions, keep successes
     valid_results = [r for r in classifier_results if isinstance(r, dict)]

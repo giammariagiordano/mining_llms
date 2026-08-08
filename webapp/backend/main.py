@@ -17,9 +17,10 @@ from pydantic import BaseModel
 
 from .db import get_db, init_db, now_iso
 from .llm_client import PRESET_TEMPLATES
+from .tufano_classifier import classify_commit_message
 from .runner import (
     is_running, pause_session, reset_session_on_startup,
-    start_phase1, start_phase2, start_phase3, subscribe, unsubscribe,
+    start_phase1, start_phase2, start_phase3, stop_session, subscribe, unsubscribe,
 )
 
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
@@ -47,16 +48,17 @@ app.add_middleware(
 
 class SessionCreate(BaseModel):
     name: str
-    classifier_models: list[str] = ["gemma3:12b", "qwen2.5:7b", "mistral:7b"]
-    aggregator_model: str = "llama3.1:8b"
-    ollama_base_url: str = "http://localhost:11434"
+    classifier_models: list[str] = ["google/gemma-4-e4b", "qwen2.5-7b-instruct", "mistral-7b-instruct-v0.3"]
+    aggregator_model: str = "meta-llama-3.1-8b-instruct"
+    ollama_base_url: str = "http://localhost:1234"
     llm_api_key: Optional[str] = None
     temperature: float = 0.0
     n_runs: int = 3
-    max_parallel_llm: int = 3
+    max_parallel_llm: int = 8
     github_token: Optional[str] = None
     branch: str = "main"
     max_commits: Optional[int] = None
+    max_smells: Optional[int] = None
 
 
 class SessionUpdate(BaseModel):
@@ -71,6 +73,7 @@ class SessionUpdate(BaseModel):
     github_token: Optional[str] = None
     branch: Optional[str] = None
     max_commits: Optional[int] = None
+    max_smells: Optional[int] = None
 
 
 class RepoAdd(BaseModel):
@@ -105,8 +108,8 @@ async def create_session(body: SessionCreate):
             """INSERT INTO sessions
                (name, classifier_models, aggregator_model, ollama_base_url,
                 llm_api_key, temperature, n_runs, max_parallel_llm, github_token, branch, max_commits,
-                created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                max_smells, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (body.name,
              _json.dumps(body.classifier_models),
              body.aggregator_model,
@@ -114,6 +117,7 @@ async def create_session(body: SessionCreate):
              body.llm_api_key,
              body.temperature, body.n_runs, body.max_parallel_llm,
              body.github_token, body.branch, body.max_commits,
+             body.max_smells,
              now_iso(), now_iso()),
         )
         session_id = cur.lastrowid
@@ -164,6 +168,7 @@ async def update_session(sid: int, body: SessionUpdate):
 
 @app.delete("/api/sessions/{sid}", status_code=204)
 async def delete_session(sid: int):
+    await stop_session(sid)
     async with get_db() as db:
         await db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         await db.commit()
@@ -462,39 +467,81 @@ async def upload_smells(sid: int, file: UploadFile = File(...)):
     return {"inserted": inserted, "total": total}
 
 
-@app.get("/api/sessions/{sid}/smells")
-async def list_smells(sid: int, page: int = 1, per_page: int = 50, status: Optional[str] = None):
-    offset = (page - 1) * per_page
-    base_query = """
+def _smells_base_query() -> str:
+    return """
         SELECT sc.*,
                r.owner || '/' || r.name as repo_name,
-               vr.primary_activity,
-               vr.tied,
-               vr.vote_count,
-               vr.total_votes,
+               (SELECT vr.primary_activity FROM vote_results vr
+                WHERE vr.smell_commit_id = sc.id
+                ORDER BY vr.prompt_pattern_id LIMIT 1) as primary_activity,
+               (SELECT vr.tied FROM vote_results vr
+                WHERE vr.smell_commit_id = sc.id
+                ORDER BY vr.prompt_pattern_id LIMIT 1) as tied,
+               (SELECT vr.vote_count FROM vote_results vr
+                WHERE vr.smell_commit_id = sc.id
+                ORDER BY vr.prompt_pattern_id LIMIT 1) as vote_count,
+               (SELECT vr.total_votes FROM vote_results vr
+                WHERE vr.smell_commit_id = sc.id
+                ORDER BY vr.prompt_pattern_id LIMIT 1) as total_votes,
                (SELECT lr.sub_activity FROM llm_results lr
-                WHERE lr.smell_commit_id = sc.id
-                GROUP BY lr.sub_activity
-                ORDER BY COUNT(*) DESC LIMIT 1) as raw_sub_activity,
+                WHERE lr.smell_commit_id = sc.id AND lr.run_number = 99
+                ORDER BY lr.prompt_pattern_id LIMIT 1) as raw_sub_activity,
                COALESCE(
                    sam.canonical,
                    (SELECT lr.sub_activity FROM llm_results lr
-                    WHERE lr.smell_commit_id = sc.id
-                    GROUP BY lr.sub_activity
-                    ORDER BY COUNT(*) DESC LIMIT 1)
+                    WHERE lr.smell_commit_id = sc.id AND lr.run_number = 99
+                    ORDER BY lr.prompt_pattern_id LIMIT 1)
                ) as sub_activity
         FROM smell_commits sc
         JOIN repositories r ON r.id = sc.repo_id
-        LEFT JOIN vote_results vr ON vr.smell_commit_id = sc.id
         LEFT JOIN sub_activity_mapping sam
                ON sam.session_id = sc.session_id
               AND sam.raw_sub_activity = (
                    SELECT lr.sub_activity FROM llm_results lr
-                   WHERE lr.smell_commit_id = sc.id
-                   GROUP BY lr.sub_activity
-                   ORDER BY COUNT(*) DESC LIMIT 1)
+                   WHERE lr.smell_commit_id = sc.id AND lr.run_number = 99
+                   ORDER BY lr.prompt_pattern_id LIMIT 1)
         WHERE sc.session_id=?
     """
+
+
+def _with_tufano_agreement(row: dict) -> dict:
+    """Adds 'tufano_agreement': whether the static Tufano-et-al category matches
+    the LLM's voted primary_activity for this smell commit. None when either
+    side has no category (e.g. Tufano found no keyword match, or not yet voted)."""
+    tufano = row.get("tufano_category")
+    llm = row.get("primary_activity")
+    if not tufano or not llm or tufano == "Other":
+        row["tufano_agreement"] = None
+    else:
+        row["tufano_agreement"] = "Agree" if tufano == llm else "Disagree"
+    return row
+
+
+def _cohen_kappa(confusion: dict) -> Optional[float]:
+    """Cohen's kappa from a {(rater_a_label, rater_b_label): count} contingency table."""
+    total = sum(confusion.values())
+    if total == 0:
+        return None
+    categories = sorted({label for pair in confusion for label in pair})
+    marg_a = {c: 0 for c in categories}
+    marg_b = {c: 0 for c in categories}
+    po = 0
+    for (a, b), cnt in confusion.items():
+        marg_a[a] += cnt
+        marg_b[b] += cnt
+        if a == b:
+            po += cnt
+    po /= total
+    pe = sum((marg_a[c] / total) * (marg_b[c] / total) for c in categories)
+    if pe == 1:
+        return 1.0
+    return (po - pe) / (1 - pe)
+
+
+@app.get("/api/sessions/{sid}/smells")
+async def list_smells(sid: int, page: int = 1, per_page: int = 50, status: Optional[str] = None):
+    offset = (page - 1) * per_page
+    base_query = _smells_base_query()
     async with get_db() as db:
         if status:
             rows = await (await db.execute(
@@ -512,7 +559,34 @@ async def list_smells(sid: int, page: int = 1, per_page: int = 50, status: Optio
             total = (await (await db.execute(
                 "SELECT COUNT(*) as c FROM smell_commits WHERE session_id=?", (sid,)
             )).fetchone())["c"]
-        return {"smells": [dict(r) for r in rows], "total": total, "page": page, "per_page": per_page}
+        smells = [_with_tufano_agreement(dict(r)) for r in rows]
+        return {"smells": smells, "total": total, "page": page, "per_page": per_page}
+
+
+@app.get("/api/sessions/{sid}/smells/export")
+async def export_smells(sid: int, status: Optional[str] = None):
+    base_query = _smells_base_query()
+    async with get_db() as db:
+        if status:
+            rows = await (await db.execute(
+                base_query + " AND sc.status=?", (sid, status),
+            )).fetchall()
+        else:
+            rows = await (await db.execute(base_query, (sid,))).fetchall()
+
+    out = io.StringIO()
+    if rows:
+        export_rows = [_with_tufano_agreement(dict(r)) for r in rows]
+        fieldnames = list(export_rows[0].keys())
+        w = csv.DictWriter(out, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(export_rows)
+
+    return StreamingResponse(
+        iter([out.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=smells_{sid}.csv"},
+    )
 
 
 @app.get("/api/sessions/{sid}/smells/{sc_id}")
@@ -544,6 +618,30 @@ async def get_smell(sid: int, sc_id: int):
         return item
 
 
+@app.post("/api/sessions/{sid}/backfill-tufano")
+async def backfill_tufano(sid: int):
+    """Retroactively compute the static Tufano-et-al category for smell_commits
+    that predate this feature (tufano_category IS NULL). Safe to re-run."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT id, commit_message FROM smell_commits WHERE session_id=? AND tufano_category IS NULL",
+            (sid,),
+        )).fetchall()
+
+        updated = 0
+        for r in rows:
+            category = classify_commit_message(r["commit_message"])
+            if category is not None:
+                await db.execute(
+                    "UPDATE smell_commits SET tufano_category=? WHERE id=?",
+                    (category, r["id"]),
+                )
+                updated += 1
+        await db.commit()
+
+    return {"checked": len(rows), "updated": updated}
+
+
 # ─── Control ──────────────────────────────────────────────────────────────────
 
 
@@ -565,6 +663,27 @@ async def start_p1(sid: int):
     return {"status": "started", "phase": 1}
 
 
+@app.post("/api/sessions/{sid}/start-all")
+async def start_all(sid: int):
+    async with get_db() as db:
+        row = await (await db.execute("SELECT status FROM sessions WHERE id=?", (sid,))).fetchone()
+        if not row:
+            raise HTTPException(404)
+        if is_running(sid):
+            return {"status": "already_running"}
+        await db.execute(
+            "UPDATE sessions SET auto_chain=1, updated_at=? WHERE id=?",
+            (now_iso(), sid),
+        )
+        await db.execute(
+            "UPDATE repositories SET status='pending', updated_at=? WHERE session_id=? AND status='scanning'",
+            (now_iso(), sid),
+        )
+        await db.commit()
+    await start_phase1(sid)
+    return {"status": "started", "phase": 1, "auto_chain": True}
+
+
 @app.post("/api/sessions/{sid}/start-phase2")
 async def start_p2(sid: int):
     async with get_db() as db:
@@ -574,7 +693,7 @@ async def start_p2(sid: int):
         if is_running(sid):
             return {"status": "already_running"}
         if not row["ollama_base_url"]:
-            raise HTTPException(400, "Ollama base URL required")
+            raise HTTPException(400, "LLM base URL required")
         # Reset stuck 'running' smell_commits to 'pending'
         await db.execute(
             "UPDATE smell_commits SET status='pending', updated_at=? WHERE session_id=? AND status='running'",
@@ -802,6 +921,51 @@ async def results_charts(sid: int, repo_id: Optional[int] = None):
         """, params_base)).fetchall()
         cross_matrix = [{"smell_type": r["smell_type"], "activity": r["primary_activity"], "count": r["cnt"]} for r in matrix_rows]
 
+        # 4b. Tufano et al. (static, keyword-based) category distribution
+        tufano_rows = await (await db.execute(f"""
+            SELECT sc.tufano_category, COUNT(*) as cnt
+            FROM smell_commits sc
+            WHERE sc.session_id=? {scope}
+              AND sc.tufano_category IS NOT NULL
+            GROUP BY sc.tufano_category
+        """, params_base)).fetchall()
+        tufano_dist = {r["tufano_category"]: r["cnt"] for r in tufano_rows}
+
+        # 4c. Agreement + confusion matrix between Tufano et al. and the LLM's voted
+        # primary_activity (first pattern per smell commit), and Cohen's kappa over it.
+        # Commits where Tufano found no keyword match ('Other'/NULL) are excluded from
+        # both the confusion matrix and kappa, since that bucket has no LLM counterpart.
+        confusion_rows = await (await db.execute(f"""
+            SELECT sc.tufano_category as tufano, vr.primary_activity as llm, COUNT(*) as cnt
+            FROM smell_commits sc
+            JOIN vote_results vr ON vr.smell_commit_id = sc.id
+                AND vr.prompt_pattern_id = (
+                    SELECT MIN(vr2.prompt_pattern_id) FROM vote_results vr2
+                    WHERE vr2.smell_commit_id = sc.id
+                )
+            WHERE sc.session_id=? {scope}
+              AND sc.tufano_category IS NOT NULL AND sc.tufano_category != 'Other'
+              AND vr.primary_activity IS NOT NULL
+            GROUP BY sc.tufano_category, vr.primary_activity
+        """, params_base)).fetchall()
+
+        confusion = {(r["tufano"], r["llm"]): r["cnt"] for r in confusion_rows}
+        tufano_agreement = {"Agree": 0, "Disagree": 0}
+        for (tufano, llm), cnt in confusion.items():
+            tufano_agreement["Agree" if tufano == llm else "Disagree"] += cnt
+
+        na_row = await (await db.execute(f"""
+            SELECT COUNT(*) as cnt FROM smell_commits sc
+            WHERE sc.session_id=? {scope}
+              AND (sc.tufano_category IS NULL OR sc.tufano_category = 'Other')
+        """, params_base)).fetchone()
+        tufano_agreement["N/A"] = na_row["cnt"]
+
+        tufano_confusion = [
+            {"tufano": t, "llm": l, "count": cnt} for (t, l), cnt in confusion.items()
+        ]
+        tufano_kappa = _cohen_kappa(confusion)
+
         # 5. Temporal: smell-introducing commits per month, per smell type
         temporal_rows = await (await db.execute(f"""
             SELECT substr(COALESCE(sc.commit_date, sc.created_at), 1, 7) as month,
@@ -845,6 +1009,10 @@ async def results_charts(sid: int, repo_id: Optional[int] = None):
         "temporal": temporal,
         "per_repo": per_repo,
         "repos": [dict(r) for r in repos_list],
+        "tufano_dist": tufano_dist,
+        "tufano_agreement": tufano_agreement,
+        "tufano_confusion": tufano_confusion,
+        "tufano_kappa": tufano_kappa,
     }
 
 
@@ -874,7 +1042,7 @@ async def export(sid: int):
             """SELECT sc.repo_id, r.owner, r.name as repo_name,
                       sc.commit_hash, sc.prev_commit_hash, sc.file_path,
                       sc.function_name, sc.smell_type, sc.smell_line,
-                      sc.commit_message,
+                      sc.commit_message, sc.tufano_category,
                       pp.name as pattern_name,
                       vr.primary_activity, vr.vote_count, vr.total_votes,
                       vr.tied, vr.tied_activities, vr.all_votes
@@ -889,10 +1057,11 @@ async def export(sid: int):
 
     out = io.StringIO()
     if rows:
-        fieldnames = list(dict(rows[0]).keys())
+        export_rows = [_with_tufano_agreement(dict(r)) for r in rows]
+        fieldnames = list(export_rows[0].keys())
         w = csv.DictWriter(out, fieldnames=fieldnames)
         w.writeheader()
-        w.writerows([dict(r) for r in rows])
+        w.writerows(export_rows)
 
     return StreamingResponse(
         iter([out.getvalue()]),
@@ -935,20 +1104,37 @@ async def session_events(sid: int):
     )
 
 
-# ─── Ollama Models ────────────────────────────────────────────────────────────
+# ─── Local LLM Models (Ollama / LM Studio / any OpenAI-compatible server) ─────
 
 
 @app.get("/api/ollama/models")
-async def list_ollama_models(base_url: str = "http://localhost:11434"):
+async def list_ollama_models(base_url: str = "http://localhost:1234"):
+    base = base_url.rstrip("/")
+
+    # Ollama's native listing endpoint
     try:
         async with httpx.AsyncClient(timeout=5) as client:
-            r = await client.get(f"{base_url.rstrip('/')}/api/tags")
+            r = await client.get(f"{base}/api/tags")
             if r.status_code == 200:
                 data = r.json()
-                return {"models": [m["name"] for m in data.get("models", [])]}
+                models = [m["name"] for m in data.get("models", [])]
+                if models:
+                    return {"models": models}
     except Exception:
         pass
-    return {"models": [], "error": "Ollama not reachable"}
+
+    # OpenAI-compatible listing endpoint (LM Studio, and anything else that speaks it)
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(f"{base}/v1/models")
+            if r.status_code == 200:
+                data = r.json()
+                models = [m["id"] for m in data.get("data", [])]
+                return {"models": models}
+    except Exception:
+        pass
+
+    return {"models": [], "error": "LLM server not reachable"}
 
 
 # ─── Dataset Stats ────────────────────────────────────────────────────────────
@@ -992,6 +1178,12 @@ async def _fetch_github_repo(client: httpx.AsyncClient, owner: str, name: str, t
         r = await client.get(f"https://api.github.com/repos/{owner}/{name}", headers=headers, timeout=10)
         if r.status_code == 200:
             return r.json()
+        if r.status_code == 401 and token:
+            # Bad/expired token: retry unauthenticated instead of failing the whole repo.
+            headers.pop("Authorization", None)
+            r = await client.get(f"https://api.github.com/repos/{owner}/{name}", headers=headers, timeout=10)
+            if r.status_code == 200:
+                return r.json()
     except Exception:
         pass
     return None

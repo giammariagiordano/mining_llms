@@ -1,12 +1,23 @@
 import os
 import re
 import shutil
+import stat
+import subprocess
 from pathlib import Path
 from typing import Optional
 import git
 
 REPOS_DIR = Path(__file__).parent.parent / "data" / "repos"
 MERGE_KEYWORDS = {"merge branch", "merge pull request", "merged in", "merge remote"}
+
+
+def _rmtree_force(path: str):
+    """shutil.rmtree that clears read-only attributes first — git's .git/objects
+    are read-only, and plain rmtree silently fails to delete them on Windows."""
+    def _on_error(func, p, exc_info):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    shutil.rmtree(path, onerror=_on_error)
 
 
 def get_repo_local_path(owner: str, name: str) -> str:
@@ -26,12 +37,31 @@ def clone_or_update(owner: str, name: str, github_token: Optional[str] = None) -
         try:
             repo = git.Repo(local_path)
             repo.git.fetch("--all")
+            _reset_to_default_branch(repo)
             return local_path
         except Exception:
-            shutil.rmtree(local_path, ignore_errors=True)
+            _rmtree_force(local_path)
 
     git.Repo.clone_from(url, local_path)
     return local_path
+
+
+def _reset_to_default_branch(repo: "git.Repo"):
+    """Move HEAD onto the remote's default branch tip.
+
+    A reused local clone can be left in a detached HEAD state at an
+    arbitrary commit by a previous per-commit checkout scan. Without this,
+    get_commits() falls back to iter_commits("HEAD") for repos whose
+    default branch isn't literally "main", silently truncating history to
+    whatever HEAD was left pointing at.
+    """
+    try:
+        default_ref = repo.git.symbolic_ref("refs/remotes/origin/HEAD")
+        default_branch = default_ref.rsplit("/", 1)[-1]
+    except Exception:
+        default_branch = "master"
+    repo.git.checkout(default_branch, force=True)
+    repo.git.reset("--hard", f"origin/{default_branch}")
 
 
 def get_commits(local_path: str, branch: str = "main", max_commits: Optional[int] = None) -> list[dict]:
@@ -70,6 +100,19 @@ def is_merge_commit(commit_data: dict) -> bool:
 def checkout_commit(local_path: str, commit_hash: str):
     repo = git.Repo(local_path)
     repo.git.checkout(commit_hash, force=True)
+
+
+def get_blob_bytes(local_path: str, commit_hash: str, file_path: str) -> Optional[bytes]:
+    """Raw content of a file at a specific commit, without touching the working tree.
+    Used to update only the changed files on disk instead of a full checkout."""
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{commit_hash}:{file_path}"],
+            cwd=local_path, capture_output=True, check=True,
+        )
+        return result.stdout
+    except subprocess.CalledProcessError:
+        return None
 
 
 def get_file_diff(local_path: str, prev_hash: str, current_hash: str, file_path: str) -> str:
@@ -160,4 +203,4 @@ def restore_to_head(local_path: str):
 
 def delete_repo(local_path: str):
     if os.path.exists(local_path):
-        shutil.rmtree(local_path, ignore_errors=True)
+        _rmtree_force(local_path)

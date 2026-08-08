@@ -6,6 +6,12 @@ from typing import Optional
 
 ACTIVITIES = ["Feature Introduction", "Bug Fixing", "Enhancement", "Refactoring"]
 
+
+def _sanitize_text(text: str) -> str:
+    """Strip lone UTF-16 surrogates (e.g. an emoji cut off mid-token by max_tokens)
+    that some local models emit — SQLite rejects them as invalid UTF-8 on insert."""
+    return text.encode("utf-8", "ignore").decode("utf-8")
+
 # ─── Prompt Templates ─────────────────────────────────────────────────────────
 
 ZERO_SHOT_TEMPLATE = """\
@@ -266,10 +272,14 @@ Respond in valid JSON only — no markdown, no text outside the JSON object:
 # ─── Ollama / OpenAI-compatible Client ────────────────────────────────────────
 
 
-def _make_client(base_url: str, api_key: str = "ollama") -> AsyncOpenAI:
+def _make_client(base_url: str, api_key: str = "lm-studio") -> AsyncOpenAI:
+    # Local inference servers can hang indefinitely on a stuck generation
+    # (no upstream timeout of their own) — without a client-side timeout that
+    # freezes the whole phase 2 loop forever instead of failing the one call.
     return AsyncOpenAI(
         base_url=f"{base_url.rstrip('/')}/v1",
         api_key=api_key,
+        timeout=180.0,
     )
 
 
@@ -286,8 +296,8 @@ async def run_ollama_query(
     prompt: str,
     model: str,
     temperature: float,
-    base_url: str = "http://localhost:11434",
-    api_key: str = "ollama",
+    base_url: str = "http://localhost:1234",
+    api_key: str = "lm-studio",
     max_retries: int = 3,
 ) -> dict:
     client = _make_client(base_url, api_key)
@@ -301,7 +311,7 @@ async def run_ollama_query(
                 max_tokens=900,
             )
 
-            raw = response.choices[0].message.content or ""
+            raw = _sanitize_text(response.choices[0].message.content or "")
             parsed = _parse_json(raw)
 
             return {
@@ -326,8 +336,8 @@ async def run_aggregator(
     responses: list[dict],
     model: str,
     temperature: float,
-    base_url: str = "http://localhost:11434",
-    api_key: str = "ollama",
+    base_url: str = "http://localhost:1234",
+    api_key: str = "lm-studio",
     max_retries: int = 3,
 ) -> dict:
     prompt = build_aggregator_prompt(smell_data, responses)
@@ -342,7 +352,7 @@ async def run_aggregator(
                 max_tokens=800,
             )
 
-            raw = response.choices[0].message.content or ""
+            raw = _sanitize_text(response.choices[0].message.content or "")
             parsed = _parse_json(raw)
 
             return {
@@ -365,8 +375,8 @@ async def run_aggregator(
 async def run_normalization_batch(
     labels: list[str],
     model: str,
-    base_url: str = "http://localhost:11434",
-    api_key: str = "ollama",
+    base_url: str = "http://localhost:1234",
+    api_key: str = "lm-studio",
     max_retries: int = 3,
 ) -> dict[str, str]:
     label_list = "\n".join(f"- {l}" for l in labels)
@@ -397,7 +407,7 @@ Respond in valid JSON only:
                 temperature=0.0,
                 max_tokens=4096,
             )
-            raw = response.choices[0].message.content or ""
+            raw = _sanitize_text(response.choices[0].message.content or "")
             parsed = _parse_json(raw)
             mappings = parsed.get("mappings", [])
             return {m["raw"]: m["canonical"] for m in mappings if "raw" in m and "canonical" in m}

@@ -43,7 +43,9 @@ const state = {
   loading: false,
   smellPage: 1,
   smellFilter: '',
-  autoRun: false,
+  newClsCount: 3,
+  cfgClsCount: 3,
+  progressSamples: [],
 };
 
 // ─── Utility ──────────────────────────────────────────────────────────────────
@@ -71,6 +73,52 @@ function progressBar(done, total, color = 'blue') {
   return `<div class="w-full bg-gray-200 rounded-full h-2 mt-1">
     <div class="bg-${color}-500 h-2 rounded-full transition-all" style="width:${Math.min(p, 100)}%"></div>
   </div><div class="text-xs text-gray-500 mt-0.5">${done}/${total} (${p}%)</div>`;
+}
+
+function recordProgressSample(done) {
+  const now = Date.now();
+  state.progressSamples.push({ t: now, done });
+  const cutoff = now - 15 * 60 * 1000; // keep last 15 minutes of samples
+  state.progressSamples = state.progressSamples.filter(s => s.t >= cutoff);
+  if (state.progressSamples.length > 50) state.progressSamples.shift();
+}
+
+function computeEta(done, total) {
+  const samples = state.progressSamples;
+  if (samples.length < 2 || !total || done >= total) return null;
+  const oldest = samples[0];
+  const newest = samples[samples.length - 1];
+  const elapsedMs = newest.t - oldest.t;
+  const doneDelta = newest.done - oldest.done;
+  if (elapsedMs < 30000 || doneDelta <= 0) return null; // need at least 30s and real progress
+  const ratePerMs = doneDelta / elapsedMs;
+  const remaining = total - done;
+  const etaMs = remaining / ratePerMs;
+  const finishDate = new Date(Date.now() + etaMs);
+  return { etaMs, finishDate };
+}
+
+function formatDuration(ms) {
+  const totalMin = Math.round(ms / 60000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  const parts = [];
+  if (days) parts.push(`${days}d`);
+  if (hours || days) parts.push(`${hours}h`);
+  parts.push(`${mins}m`);
+  return parts.join(' ');
+}
+
+function formatFinishDate(d) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getMonth()+1)}/${pad(d.getDate())}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function etaHtml(done, total) {
+  const eta = computeEta(done, total);
+  if (!eta) return `<div class="text-xs text-gray-400 mt-1">Estimating time remaining…</div>`;
+  return `<div class="text-xs text-gray-500 mt-1">Time remaining: <strong>${formatDuration(eta.etaMs)}</strong> · estimated finish: <strong>${formatFinishDate(eta.finishDate)}</strong></div>`;
 }
 
 function addLog(msg, type = 'info') {
@@ -235,29 +283,22 @@ async function renderSessions() {
           <div><label class="text-sm font-medium">Session Name *</label>
             <input id="new-name" class="mt-1 w-full border rounded-lg px-3 py-2 text-sm" placeholder="e.g. Experiment 1 - Few-shot vs Zero-shot" /></div>
           <div class="grid grid-cols-2 gap-3">
-            <div><label class="text-sm font-medium">Ollama Base URL</label>
+            <div><label class="text-sm font-medium">LLM Server Base URL</label>
               <div class="flex gap-2 mt-1">
-                <input id="new-ollama-url" value="http://localhost:11434" class="flex-1 border rounded-lg px-3 py-2 text-sm font-mono" />
+                <input id="new-ollama-url" value="http://localhost:1234" class="flex-1 border rounded-lg px-3 py-2 text-sm font-mono" />
                 <button onclick="loadModelsForCreate()" class="border px-3 py-2 rounded-lg text-sm hover:bg-gray-50 whitespace-nowrap">↻ Load</button>
               </div>
             </div>
-            <div><label class="text-sm font-medium">API Key <span class="text-gray-400">(blank = local Ollama)</span></label>
+            <div><label class="text-sm font-medium">API Key <span class="text-gray-400">(blank = local LM Studio)</span></label>
               <input id="new-llm-key" type="password" class="mt-1 w-full border rounded-lg px-3 py-2 text-sm font-mono" placeholder="optional" /></div>
           </div>
           <div id="new-models-hint" class="text-xs"></div>
-          <div class="grid grid-cols-3 gap-2">
-            <div><label class="text-sm font-medium">Classifier 1</label>
-              <select id="new-cls-0" class="mt-1 w-full border rounded-lg px-3 py-2 text-sm font-mono bg-white">
-                <option value="">— click ↻ Load —</option>
-              </select></div>
-            <div><label class="text-sm font-medium">Classifier 2</label>
-              <select id="new-cls-1" class="mt-1 w-full border rounded-lg px-3 py-2 text-sm font-mono bg-white">
-                <option value="">— click ↻ Load —</option>
-              </select></div>
-            <div><label class="text-sm font-medium">Classifier 3</label>
-              <select id="new-cls-2" class="mt-1 w-full border rounded-lg px-3 py-2 text-sm font-mono bg-white">
-                <option value="">— click ↻ Load —</option>
-              </select></div>
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="text-sm font-medium">Classifier Models <span class="text-gray-400 font-normal">(1 or more)</span></label>
+              <button type="button" onclick="addClassifierRow('new')" class="text-xs text-blue-600 hover:underline">+ Add classifier</button>
+            </div>
+            <div id="new-cls-rows" class="space-y-2">${classifierRowsHtml('new', state.newClsCount)}</div>
           </div>
           <div><label class="text-sm font-medium">Aggregator Model</label>
             <select id="new-agg" class="mt-1 w-full border rounded-lg px-3 py-2 text-sm font-mono bg-white">
@@ -319,10 +360,10 @@ async function createSession() {
   if (!name) { alert('Session name required'); return; }
   const s = await API.post('/api/sessions', {
     name,
-    ollama_base_url: el('new-ollama-url').value.trim() || 'http://localhost:11434',
+    ollama_base_url: el('new-ollama-url').value.trim() || 'http://localhost:1234',
     llm_api_key: el('new-llm-key').value.trim() || null,
-    classifier_models: [0,1,2].map(i => el(`new-cls-${i}`)?.value.trim()).filter(Boolean),
-    aggregator_model: el('new-agg').value.trim() || 'llama3.1:8b',
+    classifier_models: Array.from({length: state.newClsCount}, (_, i) => el(`new-cls-${i}`)?.value.trim()).filter(Boolean),
+    aggregator_model: el('new-agg').value.trim() || 'meta-llama-3.1-8b-instruct',
     github_token: el('new-gh').value.trim() || null,
     temperature: parseFloat(el('new-temp').value),
     n_runs: 3,
@@ -340,9 +381,11 @@ async function deleteSession(id) {
 
 async function loadSession(id) {
   stopSSE();
+  state.progressSamples = [];
   el('app').innerHTML = `<div class="max-w-6xl mx-auto px-6 py-16 text-center text-gray-400 text-sm">Loading session…</div>`;
   try {
     state.session = await API.get(`/api/sessions/${id}`);
+    if (state.session.phase2_status === 'running') recordProgressSample(state.session.phase2_done);
     state.repos = await API.get(`/api/sessions/${id}/repos`);
     state.patterns = await API.get(`/api/sessions/${id}/patterns`);
     state.tab = 'config';
@@ -381,7 +424,7 @@ function renderSessionPage() {
                   ⏸ Pause
                 </button>` : ''}
               <div class="flex items-center gap-2 text-xs text-gray-500">
-                <span class="font-mono">${s.model}</span>
+                <span class="font-mono">${(() => { try { return JSON.parse(s.classifier_models || '[]').length; } catch { return 0; } })()}× classifiers → ${s.aggregator_model || '—'}</span>
                 <span>temp=${s.temperature}</span>
                 <span>runs=${s.n_runs}</span>
               </div>
@@ -437,6 +480,9 @@ function renderTab(tab) {
 
 function renderConfig() {
   const s = state.session;
+  let savedCls = [];
+  try { savedCls = JSON.parse(s.classifier_models || '[]'); } catch {}
+  state.cfgClsCount = savedCls.length || state.cfgClsCount || 3;
 
   return `
     <div class="max-w-2xl">
@@ -454,9 +500,9 @@ function renderConfig() {
           <div class="space-y-3">
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="text-sm font-medium text-gray-700">Ollama Base URL</label>
+                <label class="text-sm font-medium text-gray-700">LLM Server Base URL</label>
                 <div class="flex gap-2 mt-1">
-                  <input id="cfg-ollama-url" value="${s.ollama_base_url || 'http://localhost:11434'}"
+                  <input id="cfg-ollama-url" value="${s.ollama_base_url || 'http://localhost:1234'}"
                     class="flex-1 border rounded-lg px-3 py-2 text-sm font-mono" />
                   <button onclick="loadModelsForConfig()" class="border px-3 py-2 rounded-lg text-sm hover:bg-gray-50 whitespace-nowrap">
                     ↻ Refresh
@@ -464,7 +510,7 @@ function renderConfig() {
                 </div>
               </div>
               <div>
-                <label class="text-sm font-medium text-gray-700">API Key <span class="text-gray-400">(blank = local Ollama)</span></label>
+                <label class="text-sm font-medium text-gray-700">API Key <span class="text-gray-400">(blank = local LM Studio)</span></label>
                 <input id="cfg-llm-key" type="password" value="${s.llm_api_key || ''}"
                   class="mt-1 w-full border rounded-lg px-3 py-2 text-sm font-mono" placeholder="optional" />
               </div>
@@ -475,21 +521,16 @@ function renderConfig() {
 
         <!-- Classifier Models -->
         <div>
-          <div class="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Classifier Models <span class="text-gray-400 font-normal normal-case">(3 models, each classifies independently)</span></div>
-          <div class="space-y-2">
-            ${[0,1,2].map(i => `
-              <div class="flex items-center gap-2">
-                <span class="text-xs text-gray-400 w-16">Model ${i+1}</span>
-                <select id="cfg-cls-${i}" class="flex-1 border rounded-lg px-3 py-2 text-sm font-mono bg-white">
-                  <option value="">Loading…</option>
-                </select>
-              </div>`).join('')}
+          <div class="flex items-center justify-between mb-3">
+            <div class="text-xs font-semibold text-gray-500 uppercase tracking-wide">Classifier Models <span class="text-gray-400 font-normal normal-case">(1 or more, each classifies independently)</span></div>
+            <button type="button" onclick="addClassifierRow('cfg')" class="text-xs text-blue-600 hover:underline">+ Add classifier</button>
           </div>
+          <div id="cfg-cls-rows" class="space-y-2">${classifierRowsHtml('cfg', state.cfgClsCount)}</div>
         </div>
 
         <!-- Aggregator -->
         <div>
-          <div class="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Aggregator Model <span class="text-gray-400 font-normal normal-case">(synthesizes the 3 responses)</span></div>
+          <div class="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Aggregator Model <span class="text-gray-400 font-normal normal-case">(synthesizes the responses)</span></div>
           <select id="cfg-agg" class="w-full border rounded-lg px-3 py-2 text-sm font-mono bg-white">
             <option value="">Loading…</option>
           </select>
@@ -509,7 +550,7 @@ function renderConfig() {
           </div>
           <div>
             <label class="text-sm font-medium text-gray-700">Max parallel smell tasks</label>
-            <input id="cfg-parallel" type="number" min="1" max="20" value="${s.max_parallel_llm || 6}"
+            <input id="cfg-parallel" type="number" min="1" max="40" value="${s.max_parallel_llm || 8}"
               class="mt-1 w-full border rounded-lg px-3 py-2 text-sm" />
           </div>
           <div>
@@ -521,6 +562,12 @@ function renderConfig() {
             <label class="text-sm font-medium text-gray-700">Max commits <span class="text-gray-400">(empty = all)</span></label>
             <input id="cfg-maxcommits" type="number" min="1" value="${s.max_commits || ''}" placeholder="all"
               class="mt-1 w-full border rounded-lg px-3 py-2 text-sm" />
+          </div>
+          <div>
+            <label class="text-sm font-medium text-gray-700">Max smells to detect <span class="text-gray-400">(empty = unlimited)</span></label>
+            <input id="cfg-maxsmells" type="number" min="1" value="${s.max_smells || ''}" placeholder="unlimited"
+              class="mt-1 w-full border rounded-lg px-3 py-2 text-sm" />
+            <p class="text-xs text-gray-400 mt-1">Phase 1 stops once this many smells are found across all repos — useful when feeding it a huge repo list.</p>
           </div>
         </div>
 
@@ -538,13 +585,46 @@ function renderConfig() {
     </div>`;
 }
 
+function classifierRowsHtml(prefix, count) {
+  return Array.from({ length: count }, (_, i) => `
+    <div class="flex items-center gap-2">
+      <span class="text-xs text-gray-400 w-16">Model ${i + 1}</span>
+      <select id="${prefix}-cls-${i}" class="flex-1 border rounded-lg px-3 py-2 text-sm font-mono bg-white">
+        <option value="">— click ↻ Load —</option>
+      </select>
+      ${count > 1 ? `<button type="button" onclick="removeClassifierRow('${prefix}', ${i})" class="text-red-400 hover:text-red-600 text-xs px-2" title="Remove">✕</button>` : ''}
+    </div>`).join('');
+}
+
+function classifierCount(prefix) { return prefix === 'new' ? state.newClsCount : state.cfgClsCount; }
+function setClassifierCount(prefix, n) { if (prefix === 'new') state.newClsCount = n; else state.cfgClsCount = n; }
+
+function addClassifierRow(prefix) {
+  setClassifierCount(prefix, classifierCount(prefix) + 1);
+  const container = el(`${prefix}-cls-rows`);
+  if (container) container.innerHTML = classifierRowsHtml(prefix, classifierCount(prefix));
+  if (prefix === 'new') loadModelsForCreate(); else loadModelsForConfig();
+}
+
+function removeClassifierRow(prefix, idx) {
+  const count = classifierCount(prefix);
+  if (count <= 1) return;
+  const values = Array.from({ length: count }, (_, i) => el(`${prefix}-cls-${i}`)?.value || '');
+  values.splice(idx, 1);
+  setClassifierCount(prefix, values.length);
+  const container = el(`${prefix}-cls-rows`);
+  if (container) container.innerHTML = classifierRowsHtml(prefix, values.length);
+  values.forEach((v, i) => {
+    const sel = el(`${prefix}-cls-${i}`);
+    if (sel && v) { const opt = document.createElement('option'); opt.value = v; opt.textContent = v; opt.selected = true; sel.appendChild(opt); }
+  });
+  if (prefix === 'new') loadModelsForCreate(); else loadModelsForConfig();
+}
+
 function populateModelSelects(prefix, models, savedValues) {
-  const SELECTS = [
-    { id: `${prefix}-cls-0`, key: 'cls0' },
-    { id: `${prefix}-cls-1`, key: 'cls1' },
-    { id: `${prefix}-cls-2`, key: 'cls2' },
-    { id: `${prefix}-agg`,   key: 'agg'  },
-  ];
+  const count = classifierCount(prefix);
+  const SELECTS = Array.from({ length: count }, (_, i) => ({ id: `${prefix}-cls-${i}`, key: `cls${i}` }));
+  SELECTS.push({ id: `${prefix}-agg`, key: 'agg' });
   const missing = [];
   SELECTS.forEach(({ id, key }) => {
     const sel = el(id);
@@ -552,7 +632,7 @@ function populateModelSelects(prefix, models, savedValues) {
     const current = savedValues[key] || '';
     sel.innerHTML = '';
     if (models.length === 0) {
-      sel.innerHTML = '<option value="">— Ollama not reachable —</option>';
+      sel.innerHTML = '<option value="">— LLM server not reachable —</option>';
       return;
     }
     if (current && !models.includes(current)) {
@@ -574,9 +654,9 @@ function populateModelSelects(prefix, models, savedValues) {
   const hint = el(`${prefix}-models-hint`);
   if (!hint) return;
   if (models.length === 0) {
-    hint.innerHTML = `<span class="text-red-500">Ollama not reachable — run: <code class="bg-gray-100 px-1 rounded">ollama serve</code></span>`;
+    hint.innerHTML = `<span class="text-red-500">LLM server not reachable — open LM Studio and start the local server (Developer tab)</span>`;
   } else if (missing.length > 0) {
-    hint.innerHTML = `<span class="text-amber-600">Not installed — run: ${missing.map(m => `<code class="bg-gray-100 px-1 rounded">ollama pull ${escHtml(m)}</code>`).join(' ')}</span>`;
+    hint.innerHTML = `<span class="text-amber-600">Not loaded in LM Studio: ${missing.map(m => `<code class="bg-gray-100 px-1 rounded">${escHtml(m)}</code>`).join(' ')}</span>`;
   } else {
     hint.innerHTML = `<span class="text-green-600">${models.length} model(s) available</span>`;
   }
@@ -585,21 +665,18 @@ function populateModelSelects(prefix, models, savedValues) {
 async function loadModelsForConfig() {
   const urlEl = el('cfg-ollama-url');
   if (!urlEl) return;
-  const baseUrl = urlEl.value.trim() || 'http://localhost:11434';
+  const baseUrl = urlEl.value.trim() || 'http://localhost:1234';
   const hint = el('cfg-models-hint');
   if (hint) hint.textContent = 'Loading models…';
   const s = state.session || {};
   let cls = [];
   try { cls = JSON.parse(s.classifier_models || '[]'); } catch {}
-  while (cls.length < 3) cls.push('');
+  const savedValues = {};
+  for (let i = 0; i < classifierCount('cfg'); i++) savedValues[`cls${i}`] = cls[i] || '';
+  savedValues.agg = s.aggregator_model || 'meta-llama-3.1-8b-instruct';
   try {
     const data = await API.get(`/api/ollama/models?base_url=${encodeURIComponent(baseUrl)}`);
-    populateModelSelects('cfg', data.models || [], {
-      cls0: cls[0] || 'gemma3:12b',
-      cls1: cls[1] || 'qwen2.5:7b',
-      cls2: cls[2] || 'mistral:7b',
-      agg:  s.aggregator_model || 'llama3.1:8b',
-    });
+    populateModelSelects('cfg', data.models || [], savedValues);
   } catch(e) {
     if (hint) hint.innerHTML = `<span class="text-red-500">Error: ${escHtml(e.message)}</span>`;
   }
@@ -608,14 +685,16 @@ async function loadModelsForConfig() {
 async function loadModelsForCreate() {
   const urlEl = el('new-ollama-url');
   if (!urlEl) return;
-  const baseUrl = urlEl.value.trim() || 'http://localhost:11434';
+  const baseUrl = urlEl.value.trim() || 'http://localhost:1234';
   const hint = el('new-models-hint');
   if (hint) hint.textContent = 'Loading…';
+  const defaults = ['google/gemma-4-e4b', 'qwen2.5-7b-instruct', 'mistral-7b-instruct-v0.3'];
+  const savedValues = {};
+  for (let i = 0; i < classifierCount('new'); i++) savedValues[`cls${i}`] = defaults[i] || '';
+  savedValues.agg = 'meta-llama-3.1-8b-instruct';
   try {
     const data = await API.get(`/api/ollama/models?base_url=${encodeURIComponent(baseUrl)}`);
-    populateModelSelects('new', data.models || [], {
-      cls0: 'gemma3:12b', cls1: 'qwen2.5:7b', cls2: 'mistral:7b', agg: 'llama3.1:8b',
-    });
+    populateModelSelects('new', data.models || [], savedValues);
   } catch(e) {
     if (hint) hint.innerHTML = `<span class="text-red-500">Error: ${escHtml(e.message)}</span>`;
   }
@@ -623,7 +702,7 @@ async function loadModelsForCreate() {
 
 async function saveConfig() {
   const s = state.session;
-  const classifiers = [0,1,2].map(i => el(`cfg-cls-${i}`)?.value.trim()).filter(Boolean);
+  const classifiers = Array.from({length: state.cfgClsCount}, (_, i) => el(`cfg-cls-${i}`)?.value.trim()).filter(Boolean);
   try {
     const updated = await API.put(`/api/sessions/${s.id}`, {
       name: el('cfg-name').value.trim(),
@@ -636,6 +715,7 @@ async function saveConfig() {
       max_parallel_llm: parseInt(el('cfg-parallel').value),
       branch: el('cfg-branch').value.trim(),
       max_commits: el('cfg-maxcommits').value ? parseInt(el('cfg-maxcommits').value) : null,
+      max_smells: el('cfg-maxsmells').value ? parseInt(el('cfg-maxsmells').value) : null,
       github_token: el('cfg-gh').value.trim() || null,
     });
     state.session = updated;
@@ -886,6 +966,7 @@ function renderData() {
           <div class="mt-3 flex gap-2">
             <button onclick="resetFailed()" class="border px-3 py-1.5 rounded-lg text-sm hover:bg-gray-50">Reset Failed</button>
             <button onclick="clearAllSmells()" class="border border-red-200 text-red-600 px-3 py-1.5 rounded-lg text-sm hover:bg-red-50">Clear All</button>
+            <button onclick="backfillTufano()" class="border border-teal-200 text-teal-700 px-3 py-1.5 rounded-lg text-sm hover:bg-teal-50" title="Compute the static Tufano et al. category for smell instances found before this feature existed">Backfill Tufano et al</button>
           </div>
         </div>
       </div>
@@ -894,6 +975,7 @@ function renderData() {
         <div class="px-4 py-3 border-b flex items-center gap-3">
           <input id="smell-filter" placeholder="Filter by smell type, repo, status..." onkeyup="filterSmells()"
             class="flex-1 border rounded-lg px-3 py-1.5 text-sm" />
+          <button onclick="downloadSmellsCsv()" class="border px-3 py-1.5 rounded-lg text-sm hover:bg-gray-50 whitespace-nowrap">⭳ Download CSV</button>
           <select id="status-filter" onchange="filterSmells()" class="border rounded-lg px-3 py-1.5 text-sm">
             <option value="">All statuses</option>
             <option value="pending">Pending</option>
@@ -937,6 +1019,8 @@ function renderSmellsTable(data) {
           <th class="px-4 py-2 text-left">Line</th>
           <th class="px-4 py-2 text-left">Function</th>
           <th class="px-4 py-2 text-left">Category</th>
+          <th class="px-4 py-2 text-left">Tufano et al</th>
+          <th class="px-4 py-2 text-left">Agreement</th>
           <th class="px-4 py-2 text-left">Sub-Activity</th>
           <th class="px-4 py-2 text-left">Status</th>
         </tr>
@@ -952,6 +1036,13 @@ function renderSmellsTable(data) {
             <td class="px-4 py-2 text-gray-500 whitespace-nowrap">${sc.function_name || '—'}</td>
             <td class="px-4 py-2 whitespace-nowrap">${sc.primary_activity
               ? `<span class="font-medium text-indigo-700">${sc.primary_activity}</span>`
+              : '<span class="text-gray-300">—</span>'}</td>
+            <td class="px-4 py-2 whitespace-nowrap">${sc.tufano_category
+              ? `<span class="font-medium text-teal-700">${sc.tufano_category}</span>`
+              : '<span class="text-gray-300">—</span>'}</td>
+            <td class="px-4 py-2 whitespace-nowrap">${
+              sc.tufano_agreement === 'Agree' ? '<span class="text-green-600 font-medium">✓ Agree</span>'
+              : sc.tufano_agreement === 'Disagree' ? '<span class="text-red-500 font-medium">✗ Disagree</span>'
               : '<span class="text-gray-300">—</span>'}</td>
             <td class="px-4 py-2 whitespace-nowrap text-gray-600">${sc.sub_activity || '<span class="text-gray-300">—</span>'}</td>
             <td class="px-4 py-2 whitespace-nowrap">${badge(sc.status)}</td>
@@ -1003,10 +1094,27 @@ async function resetFailed() {
   loadSmells();
 }
 
+function downloadSmellsCsv() {
+  const status = el('status-filter')?.value || '';
+  const url = `/api/sessions/${state.session.id}/smells/export${status ? `?status=${status}` : ''}`;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 async function clearAllSmells() {
   if (!confirm('Delete all smell instances and LLM results?')) return;
   await API.post(`/api/sessions/${state.session.id}/clear-smells`);
   addLog('Cleared all smell data', 'warn');
+  loadSmells();
+}
+
+async function backfillTufano() {
+  const r = await API.post(`/api/sessions/${state.session.id}/backfill-tufano`);
+  addLog(`Tufano et al backfill: ${r.updated}/${r.checked} smell instances classified`, 'success');
   loadSmells();
 }
 
@@ -1108,7 +1216,7 @@ function renderRun() {
             ▶▶ Run All Phases
           </button>` : `
           <div class="flex items-center gap-2 text-xs text-indigo-600 font-medium">
-            ${state.autoRun ? '<span class="animate-pulse">● Auto-running all phases…</span>' : ''}
+            ${s.auto_chain ? '<span class="animate-pulse">● Auto-running all phases…</span>' : ''}
           </div>`}
       </div>
 
@@ -1150,7 +1258,7 @@ function renderRun() {
           <div>
             <h4 class="font-semibold">Phase 2: LLM Classification</h4>
             <p class="text-xs text-gray-400 mt-0.5">
-              3 classifiers → aggregator • ${state.patterns.filter(p => p.enabled !== false && p.enabled !== 0).length} pattern(s) enabled
+              ${(() => { try { return JSON.parse(s.classifier_models || '[]').length; } catch { return 0; } })()} classifier(s) → aggregator • ${state.patterns.filter(p => p.enabled !== false && p.enabled !== 0).length} pattern(s) enabled
             </p>
           </div>
           <div class="flex items-center gap-2">
@@ -1162,6 +1270,7 @@ function renderRun() {
           </div>
         </div>
         ${progressBar(s.phase2_done, s.phase2_total || 1, 'green')}
+        ${s.phase2_status === 'running' ? etaHtml(s.phase2_done, s.phase2_total) : ''}
       </div>
 
       <!-- Phase 3 -->
@@ -1235,9 +1344,14 @@ async function startPhase3() {
 }
 
 async function startAllPhases() {
-  state.autoRun = true;
-  addLog('Auto-run: starting all phases sequentially', 'info');
-  await startPhase1();
+  addLog('Auto-run: starting all phases sequentially (server-chained, survives reload)', 'info');
+  try {
+    const r = await API.post(`/api/sessions/${state.session.id}/start-all`);
+    addLog(`Phase 1 started: ${r.status}`, 'success');
+    await refreshSession();
+    renderSessionPage();
+    switchTab('run');
+  } catch(e) { addLog(`Error: ${e.message}`, 'error'); }
 }
 
 async function showMappingTable() {
@@ -1290,7 +1404,9 @@ const ACT_COLORS = {
   'Refactoring': '#8b5cf6',
   'Unclassified': '#9ca3af',
   'Unknown': '#9ca3af',
+  'Other': '#94a3b8',
 };
+const AGREEMENT_COLORS = { 'Agree': '#22c55e', 'Disagree': '#ef4444', 'N/A': '#9ca3af' };
 const ACT_LIST = ['Feature Introduction', 'Bug Fixing', 'Enhancement', 'Refactoring'];
 const ACT_LIST_FULL = ['Feature Introduction', 'Bug Fixing', 'Enhancement', 'Refactoring', 'Unclassified'];
 
@@ -1396,6 +1512,12 @@ function renderResultsContent(charts, summary) {
     <div class="grid grid-cols-2 gap-4 mb-4">
       ${_chartCard('chart-subactivity', 'Top Sub-Activities', 'Top 20 normalized sub-activity labels', 'chart-subactivity')}
       ${_chartCard('chart-cross', 'Smell Type × Activity', 'Stacked distribution per smell type', 'chart-cross')}
+    </div>
+
+    <!-- Row 2b: Tufano et al distribution + agreement with LLM -->
+    <div class="grid grid-cols-2 gap-4 mb-4">
+      ${_chartCard('chart-tufano', 'Tufano et al Distribution', 'Static keyword-based classification of commit messages', 'chart-tufano')}
+      ${_chartCard('chart-tufano-agreement', 'Tufano et al vs LLM Agreement', 'Does the static classifier agree with the LLM-voted category?', 'chart-tufano-agreement')}
     </div>
 
     <!-- Row 3: temporal full width -->
@@ -1518,6 +1640,32 @@ function renderAllCharts(charts, summary) {
       type: 'bar',
       data: { labels: smellTypes, datasets },
       options: { responsive: true, scales: { x: { stacked: true, ticks: { maxRotation: 45, font: { size: 10 } } }, y: { stacked: true, beginAtZero: true } }, plugins: { legend: { position: 'bottom' } } },
+    });
+  }
+
+  // 4b. Tufano et al distribution donut
+  _destroyChart('tufano');
+  const tufCanvas = el('chart-tufano');
+  if (tufCanvas && charts.tufano_dist && Object.keys(charts.tufano_dist).length) {
+    const labels = Object.keys(charts.tufano_dist);
+    const vals = Object.values(charts.tufano_dist);
+    state.charts['tufano'] = new Chart(tufCanvas, {
+      type: 'doughnut',
+      data: { labels, datasets: [{ data: vals, backgroundColor: labels.map(l=>ACT_COLORS[l]||'#9ca3af'), borderWidth: 2, borderColor: '#fff' }] },
+      options: { responsive: true, plugins: { legend: { position: 'right' }, tooltip: { callbacks: { label: ctx => `${ctx.label}: ${ctx.raw} (${vals.reduce((a,b)=>a+b,0)?Math.round(ctx.raw/vals.reduce((a,b)=>a+b,0)*100):0}%)` } } }, cutout: '55%' },
+    });
+  }
+
+  // 4c. Tufano et al vs LLM agreement donut
+  _destroyChart('tufano-agreement');
+  const tufAgrCanvas = el('chart-tufano-agreement');
+  if (tufAgrCanvas && charts.tufano_agreement && Object.keys(charts.tufano_agreement).length) {
+    const labels = Object.keys(charts.tufano_agreement);
+    const vals = Object.values(charts.tufano_agreement);
+    state.charts['tufano-agreement'] = new Chart(tufAgrCanvas, {
+      type: 'doughnut',
+      data: { labels, datasets: [{ data: vals, backgroundColor: labels.map(l=>AGREEMENT_COLORS[l]||'#9ca3af'), borderWidth: 2, borderColor: '#fff' }] },
+      options: { responsive: true, plugins: { legend: { position: 'right' }, tooltip: { callbacks: { label: ctx => `${ctx.label}: ${ctx.raw} (${vals.reduce((a,b)=>a+b,0)?Math.round(ctx.raw/vals.reduce((a,b)=>a+b,0)*100):0}%)` } } }, cutout: '55%' },
     });
   }
 
@@ -1678,33 +1826,25 @@ function handleSSEMessage(msg) {
       if (state.session) {
         state.session.phase2_done = msg.done;
         state.session.phase2_total = msg.total;
+        recordProgressSample(msg.done);
         updateRunTab();
       }
       break;
 
     case 'phase1_complete':
       addLog(`Phase 1 complete! Found ${msg.smell_count} smell instances.`, 'success');
-      refreshSession().then(() => {
-        if (state.autoRun) {
-          addLog('Auto-run: starting Phase 2…', 'info');
-          startPhase2();
-        }
-      });
+      // Chaining to Phase 2 (when auto-run) happens server-side now — survives reload/SSE drop.
+      refreshSession();
       break;
 
     case 'phase2_complete':
       addLog('Phase 2 complete! All smell commits classified.', 'success');
-      refreshSession().then(() => {
-        if (state.autoRun) {
-          addLog('Auto-run: starting Phase 3…', 'info');
-          startPhase3();
-        }
-      });
+      // Chaining to Phase 3 (when auto-run) happens server-side now — survives reload/SSE drop.
+      refreshSession();
       break;
 
     case 'phase3_complete':
       addLog(`Phase 3 complete! ${msg.mapped} labels normalized.`, 'success');
-      state.autoRun = false;
       refreshSession();
       if (state.tab === 'data') loadSmells(state.smellPage);
       break;
@@ -1802,6 +1942,7 @@ window.removePatternAt = removePatternAt;
 window.uploadSmells = uploadSmells;
 window.resetFailed = resetFailed;
 window.clearAllSmells = clearAllSmells;
+window.backfillTufano = backfillTufano;
 window.filterSmells = filterSmells;
 window.loadSmells = loadSmells;
 window.viewSmellDetail = viewSmellDetail;
@@ -1819,6 +1960,9 @@ window.importLocalPath = importLocalPath;
 window.clearAllRepos = clearAllRepos;
 window.loadModelsForConfig = loadModelsForConfig;
 window.loadModelsForCreate = loadModelsForCreate;
+window.addClassifierRow = addClassifierRow;
+window.removeClassifierRow = removeClassifierRow;
+window.downloadSmellsCsv = downloadSmellsCsv;
 window.loadDatasetStats = loadDatasetStats;
 window.refreshResults = refreshResults;
 window.route = route;

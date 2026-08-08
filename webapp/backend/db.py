@@ -141,6 +141,9 @@ async def init_db():
             "ALTER TABLE llm_results ADD COLUMN model_name TEXT",
             "ALTER TABLE sessions ADD COLUMN llm_api_key TEXT",
             "ALTER TABLE sessions ADD COLUMN n_runs INTEGER NOT NULL DEFAULT 3",
+            "ALTER TABLE sessions ADD COLUMN auto_chain INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE smell_commits ADD COLUMN tufano_category TEXT",
+            "ALTER TABLE sessions ADD COLUMN max_smells INTEGER",
         ]:
             try:
                 await db.execute(migration)
@@ -156,4 +159,12 @@ async def get_db():
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await db.execute("PRAGMA journal_mode = WAL")
+        # NORMAL is safe under WAL (only fsyncs at checkpoints, not every commit)
+        # and cuts write latency substantially under the concurrent phase2 load.
+        await db.execute("PRAGMA synchronous = NORMAL")
+        await db.execute("PRAGMA cache_size = -64000")
+        # Without this, a writer contending with another concurrent writer gets
+        # "database is locked" immediately instead of waiting — hits hard when
+        # many repos scan in parallel and all write to smell_commits/repositories.
+        await db.execute("PRAGMA busy_timeout = 30000")
         yield db
